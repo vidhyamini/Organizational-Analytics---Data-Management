@@ -21,6 +21,7 @@ Required packages::
 from __future__ import annotations
 
 
+
 import math
 from pathlib import Path
 
@@ -325,6 +326,101 @@ def check_category_consistency(df: pd.DataFrame) -> dict:
 
     return issues
 
+
+# ----------------------------------------------------------------------
+# Extra: Detect mixed data types
+# ----------------------------------------------------------------------
+def check_mixed_datatypes(
+    df: pd.DataFrame,
+    numeric_threshold: float = 0.7
+) -> pd.DataFrame:
+    """
+    Detect:
+    1. Columns containing mixed Python data types.
+    2. Text columns containing mostly numeric values.
+
+    Does not modify the original DataFrame.
+    """
+
+    _section("Mixed Data Type Checks")
+
+    issues = []
+
+    for col in df.columns:
+
+        series = df[col].dropna()
+
+        if series.empty:
+            continue
+
+        # Check actual Python types
+        types_found = series.map(
+            lambda x: type(x).__name__
+        ).unique().tolist()
+
+        mixed_types = len(types_found) > 1
+
+        numeric_ratio = None
+        invalid_examples = []
+
+        # Only inspect text/object columns
+        if (
+            pd.api.types.is_object_dtype(df[col])
+            or pd.api.types.is_string_dtype(df[col])
+        ):
+
+            # Attempt numerical conversion
+            converted = pd.to_numeric(
+                series,
+                errors="coerce"
+            )
+
+            numeric_ratio = converted.notna().mean()
+
+            invalid_examples = (
+                series[converted.isna()]
+                .astype(str)
+                .unique()
+                .tolist()[:5]
+            )
+
+        # Detect mostly numeric columns containing invalid text
+        suspicious_numeric = (
+            numeric_ratio is not None
+            and numeric_threshold <= numeric_ratio < 1
+        )
+
+        if mixed_types or suspicious_numeric:
+
+            issues.append({
+                "column": col,
+                "pandas_dtype": str(df[col].dtype),
+                "python_types": types_found,
+                "numeric_ratio": (
+                    round(numeric_ratio, 2)
+                    if numeric_ratio is not None
+                    else None
+                ),
+                "invalid_examples": invalid_examples
+            })
+
+    report = pd.DataFrame(
+        issues,
+        columns=[
+            "column",
+            "pandas_dtype",
+            "python_types",
+            "numeric_ratio",
+            "invalid_examples"
+        ]
+    )
+
+    if report.empty:
+        _md("OK: No suspicious mixed data types detected.")
+    else:
+        _show(report, title="Potential mixed data type issues")
+
+    return report
 
 # ----------------------------------------------------------------------
 # 4. Numerical features: describe + histogram + boxplot
@@ -681,6 +777,9 @@ def run_eda(
 
     # NEW: Detect inconsistent category labels
     check_category_consistency(raw)
+
+    # NEW: Detect mixed data types
+    check_mixed_datatypes(raw)
 
     quality_checks(raw, target, id_column=id_column)
 
