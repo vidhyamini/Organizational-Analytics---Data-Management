@@ -96,10 +96,23 @@ def get_feature_lists(
 # ----------------------------------------------------------------------
 # 1. Load data
 # ----------------------------------------------------------------------
-def load_data(path: str | Path, **read_csv_kwargs) -> pd.DataFrame:
+def load_data(path: str | Path, **read_kwargs) -> pd.DataFrame:
     """Read a CSV file and print basic information. Extra kwargs go to pd.read_csv."""
     path = Path(path)
-    df = pd.read_csv(path, **read_csv_kwargs)
+
+    extension = path.suffix.lower()
+
+    if extension == ".csv":
+        df = pd.read_csv(path, **read_kwargs)
+
+    elif extension in (".xlsx", ".xls", ".xlsm"):
+        df = pd.read_excel(path, **read_kwargs)
+
+    else:
+        raise ValueError(
+            f"Unsupported file format: {extension}. "
+            "Use CSV, XLSX, XLS, or XLSM."
+        )
 
     memory_mb = df.memory_usage(deep=True).sum() / 1024**2
     _section("Data loaded")
@@ -380,10 +393,35 @@ def quality_checks(
     na_tokens=DEFAULT_NA_TOKENS,
     max_preview_rows: int = 5,
     max_na_rows: int = 10,
+    id_column: str | None = None, #  if the unique identifier column is known, we can check for duplicates based on that column only. Ex: if employee_id = 101 appeares 2 times with different values, this will bot be triggered with current code. 
 ) -> None:
     _section("Quality checks")
 
     n_dup = int(df.duplicated().sum())
+
+    # NEW: Check duplicate IDs
+    if id_column is not None:
+        if id_column not in df.columns:
+            raise ValueError(f"ID column '{id_column}' not found.")
+
+        id_mask = (
+            df[id_column].notna()
+            & df[id_column].duplicated(keep=False)
+        )
+
+        duplicate_id_rows = df.loc[id_mask]
+        n_duplicate_ids = duplicate_id_rows[id_column].nunique()
+
+        print(f"\nDuplicate IDs in '{id_column}': {n_duplicate_ids}")
+        print(f"Rows affected: {len(duplicate_id_rows)}")
+
+        if not duplicate_id_rows.empty:
+            _show(
+                duplicate_id_rows.head(10),
+                title="Duplicate ID records"
+            )
+
+
     constant_cols = [c for c in df.columns if df[c].nunique(dropna=False) <= 1]
     _, categorical = get_feature_lists(df, target)
     high_card = [c for c in categorical if df[c].nunique() > high_card_threshold]
@@ -467,7 +505,6 @@ def quality_checks(
         _show(na_rows)
 
 
-
 # ----------------------------------------------------------------------
 # Run everything
 # ----------------------------------------------------------------------
@@ -476,24 +513,25 @@ def run_eda(
     target: str | None = None,
     imbalance_threshold: float = 0.2,
     encode: bool = True,
-    **read_csv_kwargs,
+    id_column: str | None = None,  # NEW
+    **read_kwargs,
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """
     Run all checks in order.
 
-    ``data`` 可以是檔案路徑，或是已經載入好的 DataFrame。
-    當傳入 DataFrame 時，``read_csv_kwargs`` 不會被使用。
+    ``data`` can be a file path or a DataFrame that is already loaded.
+    When a DataFrame is passed, ``read_csv_kwargs`` is ignored.
 
     Returns ``(raw, raw_encoded)``; ``raw_encoded`` is None when ``encode=False``.
     """
     if isinstance(data, pd.DataFrame):
         raw = data.copy()
     else:
-        raw = load_data(data, **read_csv_kwargs)
+        raw = load_data(data, **read_kwargs)
 
     overview(raw)
     missing_report(raw)
-    quality_checks(raw, target)
+    quality_checks(raw, target, id_column=id_column)
 
     numeric_summary(raw, target)
     plot_histograms(raw, target)
@@ -505,16 +543,17 @@ def run_eda(
     if target is not None:
         class_balance(raw, target, imbalance_threshold)
 
-    
-    return raw
+    raw_encoded = None
+    if encode:
+        _, categorical = get_feature_lists(raw, target)
+        raw_encoded = pd.get_dummies(raw, columns=categorical, drop_first=True, dtype=int)
+
+    return raw, raw_encoded
 
 
 # ----------------------------------------------------------------------
-# plot Correlation_heatmap
+# Correlation heatmap
 # ----------------------------------------------------------------------
-
-
-
 def plot_corr_heatmap(
     df,
     columns=None,
@@ -526,28 +565,28 @@ def plot_corr_heatmap(
     figsize=None,
     save_path=None,
 ):
-    """畫相關係數熱圖，可指定要納入的欄位。
+    """Plot a correlation heatmap, optionally for selected columns only.
 
-    參數
-    ----
+    Parameters
+    ----------
     df : pd.DataFrame
-        原始資料（注意：這裡傳入的是 df，不是 corr_matrix）
-    columns : list of str 或 None
-        指定要納入的欄位，None 時使用所有數值欄位
+        The raw data (note: pass the DataFrame, not a correlation matrix).
+    columns : list of str or None
+        Columns to include. If None, all numeric columns are used.
     method : str
-        相關係數的算法："pearson"、"spearman" 或 "kendall"
+        Correlation method: "pearson", "spearman" or "kendall".
     title : str
-        圖的標題
+        Plot title.
     annot : bool
-        是否在格子內顯示數值
+        Whether to show the value in each cell.
     fmt : str
-        數值的格式
+        Number format for the cell values.
     triangle : bool
-        True 時只顯示下三角
-    figsize : tuple 或 None
-        圖的大小，None 時依欄位數自動決定
-    save_path : str 或 None
-        有給路徑就存成圖檔
+        If True, show only the lower triangle.
+    figsize : tuple or None
+        Figure size. If None, it is set from the number of columns.
+    save_path : str or None
+        If given, the figure is saved to this path.
     """
     if columns is None:
         data = df.select_dtypes(include=["number"])
@@ -555,22 +594,23 @@ def plot_corr_heatmap(
         if isinstance(columns, str):
             columns = [columns]
 
-        # 只保留存在且為數值型態的欄位，其餘跳過並警告，不中斷執行
+        # Keep only columns that exist and are numeric; skip the rest with a
+        # warning instead of stopping
         missing = [c for c in columns if c not in df.columns]
         non_numeric = [
             c for c in columns
             if c in df.columns and not np.issubdtype(df[c].dtype, np.number)
         ]
         if missing:
-            warnings.warn(f"找不到以下欄位，已跳過：{missing}")
+            warnings.warn(f"Columns not found, skipped: {missing}")
         if non_numeric:
-            warnings.warn(f"以下欄位不是數值型態，已跳過：{non_numeric}")
+            warnings.warn(f"Columns are not numeric, skipped: {non_numeric}")
 
         valid = [c for c in columns if c in df.columns and c not in non_numeric]
         data = df[valid]
 
     if data.shape[1] < 2:
-        warnings.warn("可用的數值欄位少於 2 個，無法計算相關係數")
+        warnings.warn("Fewer than 2 numeric columns available; cannot compute correlation.")
         return None
 
     corr_matrix = data.corr(method=method)
