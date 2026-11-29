@@ -20,6 +20,7 @@ Required packages::
 
 from __future__ import annotations
 
+
 import math
 from pathlib import Path
 
@@ -180,6 +181,149 @@ def missing_report(df: pd.DataFrame) -> pd.DataFrame:
         _show(report, title="Columns with missing values")
         _md(f"WARNING: {len(report)} column(s) have missing values.")
     return report
+
+
+# ----------------------------------------------------------------------
+# Extra: Detect hidden missing values
+# ----------------------------------------------------------------------
+def check_hidden_missing(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Detect missing values stored as text.
+
+    Examples: "NA", "null", "?", "", "   "
+
+    Does not modify the original DataFrame.
+    """
+
+    _section("Hidden Missing Value Checks")
+
+    missing_tokens = {
+        "na", "n/a", "nan", "null",
+        "none", "-", "?", ""
+    }
+
+    results = []
+
+    # Check all text columns
+    for col in df.select_dtypes(
+        include=["object", "string"]
+    ).columns:
+
+        # Normalize text temporarily
+        normalized = df[col].map(
+            lambda x: x.strip().lower()
+            if isinstance(x, str) else x
+        )
+
+        # Identify hidden missing values
+        mask = normalized.map(
+            lambda x: isinstance(x, str)
+            and x in missing_tokens
+        )
+
+        count = int(mask.sum())
+
+        if count > 0:
+            results.append({
+                "column": col,
+                "hidden_missing_count": count,
+                "hidden_missing_pct": round(
+                    count / len(df) * 100, 2
+                ),
+                "examples": (
+                    df.loc[mask, col]
+                    .astype(str)
+                    .unique()
+                    .tolist()[:5]
+                )
+            })
+
+    report = pd.DataFrame(
+        results,
+        columns=[
+            "column",
+            "hidden_missing_count",
+            "hidden_missing_pct",
+            "examples"
+        ]
+    )
+
+    if report.empty:
+        _md("OK: No hidden missing values detected.")
+    else:
+        _show(report, title="Hidden missing values")
+        _md(
+            "WARNING: These values are stored as text "
+            "and may not be recognized as missing."
+        )
+
+    return report
+
+
+
+# ----------------------------------------------------------------------
+# Extra: Check categorical consistency
+# ----------------------------------------------------------------------
+def check_category_consistency(df: pd.DataFrame) -> dict:
+    """
+    Detect categorical values that differ only in
+    capitalization or surrounding whitespace.
+
+    Does not modify the original DataFrame.
+    """
+
+    _section("Categorical Consistency Checks")
+
+    issues = {}
+
+    categorical_cols = df.select_dtypes(
+        include=["object", "string", "category"]
+    ).columns
+
+    for col in categorical_cols:
+
+        # Get non-missing string values
+        original = df[col].dropna()
+
+        original = original[
+            original.map(lambda x: isinstance(x, str))
+        ]
+
+        if original.empty:
+            continue
+
+        # Normalize temporarily for comparison
+        normalized = original.map(
+            lambda x: x.strip().casefold()
+        )
+
+        mapping = pd.DataFrame({
+            "original": original,
+            "normalized": normalized
+        }).drop_duplicates()
+
+        # Group different original values
+        grouped = mapping.groupby("normalized")[
+            "original"
+        ].agg(list)
+
+        inconsistent = grouped[
+            grouped.map(len) > 1
+        ]
+
+        if not inconsistent.empty:
+
+            issues[col] = inconsistent
+
+            print(f"\nPotential inconsistencies in: {col}")
+
+            for value, variants in inconsistent.items():
+                print(f"  {value}: {variants}")
+
+    if not issues:
+        _md("OK: No categorical inconsistencies detected.")
+
+    return issues
 
 
 # ----------------------------------------------------------------------
@@ -531,6 +675,13 @@ def run_eda(
 
     overview(raw)
     missing_report(raw)
+
+    # NEW: Check hidden missing values
+    check_hidden_missing(raw)
+
+    # NEW: Detect inconsistent category labels
+    check_category_consistency(raw)
+
     quality_checks(raw, target, id_column=id_column)
 
     numeric_summary(raw, target)
